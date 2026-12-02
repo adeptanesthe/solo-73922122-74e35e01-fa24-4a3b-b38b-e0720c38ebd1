@@ -1,0 +1,21 @@
+services:
+  nft-ledger:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: nft-pack-ledger:1.0.0
+    container_name: nft-pack-ledger
+    ports:
+      - "${NFT_HOST_PORT:-8000}:8000"
+    environment:
+      # SQLite 账本落在挂载卷里，容器重启 / 重建后历史链与持有人仍可查
+      NFT_DB_PATH: /data/nft.db
+      NFT_HOST: "0.0.0.0"
+      NFT_PORT: "8000"
+    volumes:
+      - nft-ledger-data:/data
+    restart: unless-stopped
+
+volumes:
+  nft-ledger-data:
+    name: nft-ledger-data

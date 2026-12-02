@@ -1,0 +1,168 @@
+# 组合 NFT 整包交割账本 —— 演示请求集（REST Client / VS Code 可直接逐段发送）
+#
+# 前置：
+#   docker compose up --build        # 或本地：uvicorn app.main:app --port 8000
+# 全新数据库按本文件顺序执行时，流水号依次为 TX-00000001 ...；
+# 实际流水号以每个响应体的 txn_no 为准（也可运行 `bash demo.sh` 自动串联并断言）。
+#
+# 地址约定（离线账本只做地址同一性核验，不校验链上签名）：
+#   Alice = 0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa   期初持有人
+#   Bob   = 0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb   受让 / 拆出人
+#   Carol = 0xcccccccccccccccccccccccccccccccccccccccc   最终受让
+@baseUrl = http://127.0.0.1:8000
+@alice = 0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+@bob   = 0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+@carol = 0xcccccccccccccccccccccccccccccccccccccccc
+@dead  = 0xdddddddddddddddddddddddddddddddddddddddd
+
+### 0. 健康检查 / 账本计数
+GET {{baseUrl}}/health
+
+### 1. 合成装备并登记期初持有人（operator 必须等于 initial_holder）
+# 预期流水 TX-00000001
+POST {{baseUrl}}/api/equipment/synthesize
+Content-Type: application/json
+
+{
+  "eq_id": "EQ-ARMOR",
+  "name": "玄铁战甲",
+  "initial_holder": "{{alice}}",
+  "operator": "{{alice}}"
+}
+
+### 2. 合成能量核心（TX-00000002）
+POST {{baseUrl}}/api/equipment/synthesize
+Content-Type: application/json
+
+{
+  "eq_id": "EQ-CORE",
+  "name": "能量核心",
+  "initial_holder": "{{alice}}",
+  "operator": "{{alice}}"
+}
+
+### 3. 合成星辉宝石（TX-00000003）
+POST {{baseUrl}}/api/equipment/synthesize
+Content-Type: application/json
+
+{
+  "eq_id": "EQ-GEM",
+  "name": "星辉宝石",
+  "initial_holder": "{{alice}}",
+  "operator": "{{alice}}"
+}
+
+### 4. 合成疾风斗篷（TX-00000004）
+POST {{baseUrl}}/api/equipment/synthesize
+Content-Type: application/json
+
+{
+  "eq_id": "EQ-CLOAK",
+  "name": "疾风斗篷",
+  "initial_holder": "{{alice}}",
+  "operator": "{{alice}}"
+}
+
+### 5. Bob 自己的佣兵戒指（TX-00000005，用于跨持有人负例）
+POST {{baseUrl}}/api/equipment/synthesize
+Content-Type: application/json
+
+{
+  "eq_id": "EQ-RING",
+  "name": "佣兵戒指",
+  "initial_holder": "{{bob}}",
+  "operator": "{{bob}}"
+}
+
+### 6. 装配：CORE 装进 ARMOR（TX-00000006）
+POST {{baseUrl}}/api/assembly/attach
+Content-Type: application/json
+
+{ "child_eq_id": "EQ-CORE", "parent_eq_id": "EQ-ARMOR", "operator": "{{alice}}" }
+
+### 7. 装配：GEM 装进 CORE（TX-00000007）—— 形成 ARMOR -> CORE -> GEM 三层链
+POST {{baseUrl}}/api/assembly/attach
+Content-Type: application/json
+
+{ "child_eq_id": "EQ-GEM", "parent_eq_id": "EQ-CORE", "operator": "{{alice}}" }
+
+### 8. 装配：CLOAK 装进 ARMOR（TX-00000008）
+POST {{baseUrl}}/api/assembly/attach
+Content-Type: application/json
+
+{ "child_eq_id": "EQ-CLOAK", "parent_eq_id": "EQ-ARMOR", "operator": "{{alice}}" }
+
+### 9. 负例：CORE 已非最外层，重复装配 -> 409 CHILD_NOT_OUTERMOST（整笔退回）
+POST {{baseUrl}}/api/assembly/attach
+Content-Type: application/json
+
+{ "child_eq_id": "EQ-CORE", "parent_eq_id": "EQ-ARMOR", "operator": "{{alice}}" }
+
+### 10. 负例：把 ARMOR 装进自己的下属 GEM -> 400 CYCLE_DETECTED
+POST {{baseUrl}}/api/assembly/attach
+Content-Type: application/json
+
+{ "child_eq_id": "EQ-ARMOR", "parent_eq_id": "EQ-GEM", "operator": "{{alice}}" }
+
+### 11. 负例：Bob 的 RING 装进 Alice 的 ARMOR -> 403 HOLDER_MISMATCH
+POST {{baseUrl}}/api/assembly/attach
+Content-Type: application/json
+
+{ "child_eq_id": "EQ-RING", "parent_eq_id": "EQ-ARMOR", "operator": "{{bob}}" }
+
+### 12. 负例：陌生地址试图过户 -> 403 OPERATOR_NOT_HOLDER（无任何写入）
+POST {{baseUrl}}/api/transfer
+Content-Type: application/json
+
+{ "root_eq_id": "EQ-ARMOR", "operator": "{{dead}}", "to_address": "{{bob}}" }
+
+### 13. 正例：Alice 将最外层整包 ARMOR（含 CORE/GEM/CLOAK）过户给 Bob
+# 预期流水 TX-00000009；写入量与包内 4 件无关，只追加 ARMOR 的一条持有人版本
+POST {{baseUrl}}/api/transfer
+Content-Type: application/json
+
+{ "root_eq_id": "EQ-ARMOR", "operator": "{{alice}}", "to_address": "{{bob}}" }
+
+### 14. 负例：GEM 是子件不是最外层 -> 409 NOT_OUTERMOST
+POST {{baseUrl}}/api/transfer
+Content-Type: application/json
+
+{ "root_eq_id": "EQ-GEM", "operator": "{{bob}}", "to_address": "{{carol}}" }
+
+### 15. 负例：Alice 旧地址在过户后再操作 -> 403 OPERATOR_NOT_HOLDER
+POST {{baseUrl}}/api/transfer
+Content-Type: application/json
+
+{ "root_eq_id": "EQ-ARMOR", "operator": "{{alice}}", "to_address": "{{carol}}" }
+
+### 16. Bob 拆出 CORE；CORE 与下属 GEM 成为独立整包，归属拆出前持有人 Bob
+# 预期流水 TX-00000010
+POST {{baseUrl}}/api/assembly/detach
+Content-Type: application/json
+
+{ "eq_id": "EQ-CORE", "operator": "{{bob}}" }
+
+### 17. Bob 将拆出的 CORE 整包（含 GEM）过户给 Carol（TX-00000011）
+POST {{baseUrl}}/api/transfer
+Content-Type: application/json
+
+{ "root_eq_id": "EQ-CORE", "operator": "{{bob}}", "to_address": "{{carol}}" }
+
+### 18. 交割员核对：GEM 在“GEM 装入 CORE”那笔之后的链与持有人（应为 Alice，三层链）
+GET {{baseUrl}}/api/query/chain?equipment_id=EQ-GEM&txn_no=TX-00000007
+
+### 19. 核对：GEM 在 ARMOR 整包过户给 Bob 那笔之后（链不变，持有人 Bob）
+GET {{baseUrl}}/api/query/chain?equipment_id=EQ-GEM&txn_no=TX-00000009
+
+### 20. 核对：GEM 在 CORE 拆出那笔之后（链变为 CORE->GEM，持有人 Bob）
+GET {{baseUrl}}/api/query/chain?equipment_id=EQ-GEM&txn_no=TX-00000010
+
+### 21. 核对：GEM 在 CORE 包过户给 Carol 之后（链 CORE->GEM，持有人 Carol）
+GET {{baseUrl}}/api/query/chain?equipment_id=EQ-GEM&txn_no=TX-00000011
+
+### 22. 查 ARMOR 当前状态（根 ARMOR，持有人 Bob，成员仅剩 ARMOR+CLOAK）
+GET {{baseUrl}}/api/equipment/EQ-ARMOR
+
+### 23. 流水台账（倒序）与单笔详情
+GET {{baseUrl}}/api/transactions?limit=50
+GET {{baseUrl}}/api/transactions/TX-00000009
