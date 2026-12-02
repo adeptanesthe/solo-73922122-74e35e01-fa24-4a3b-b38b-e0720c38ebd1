@@ -14,6 +14,10 @@
 @bob   = 0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 @carol = 0xcccccccccccccccccccccccccccccccccccccccc
 @dead  = 0xdddddddddddddddddddddddddddddddddddddddd
+@erin     = 0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+@merchant = 0xffffffffffffffffffffffffffffffffffffffff
+@buyer    = 0x9999999999999999999999999999999999999999
+@aliceUpper = 0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 
 ### 0. 健康检查 / 账本计数
 GET {{baseUrl}}/health
@@ -166,3 +170,208 @@ GET {{baseUrl}}/api/equipment/EQ-ARMOR
 ### 23. 流水台账（倒序）与单笔详情
 GET {{baseUrl}}/api/transactions?limit=50
 GET {{baseUrl}}/api/transactions/TX-00000009
+
+# ============================================================================
+# 第 9 章：组合 NFT 出售 · 待分版税 · 拆包后凭流水领款
+#
+# 前置：已按 1~23 段在【全新数据库】顺序发送（前 11 笔接受的流水为
+#       TX-00000001..TX-00000011；负例不占流水号）。本章从 TX-00000012 起编号。
+# 故事：5 件装备各有不同的期初持有人（Alice×2、Bob、Carol、Erin），
+#       先各自卖给打包商户 merchant，由 merchant 装成 EQ-RT-A1 为根的包；
+#       merchant 整包卖给 buyer 时填报待分版税 12（最小单位）。
+# 分账（n=5，根件 EQ-RT-A1 算一份）：12 = 5*2 + 2
+#   每件基础 2；尾差 2 按装备号升序补前两件 EQ-RT-A1、EQ-RT-A2（各 +1）：
+#   RT-A1=3(RT 的根)、RT-A2=3（均 Alice），RT-B1=2(Bob)、RT-C1=2(Carol)、RT-E1=2(Erin)
+#   按期初持有人合计：Alice=6、Bob=2、Carol=2、Erin=2，合计 12。
+# 随后 buyer 拆出 RT-C1 并转售给 Carol；各期初持有人仍凭 TX-00000026 领款。
+# 尾差 R<n 的零额边界（R=3/n=5 时 Carol/Erin 合计为 0）见 scripts/royalty_tail_demo.py。
+# ============================================================================
+
+### 24. 合成版税包成员 EQ-RT-A1（期初 Alice；TX-00000012，根件）
+POST {{baseUrl}}/api/equipment/synthesize
+Content-Type: application/json
+
+{
+  "eq_id": "EQ-RT-A1",
+  "name": "版税甲一",
+  "initial_holder": "{{alice}}",
+  "operator": "{{alice}}"
+}
+
+### 25. 合成 EQ-RT-A2（期初 Alice；TX-00000013）
+POST {{baseUrl}}/api/equipment/synthesize
+Content-Type: application/json
+
+{
+  "eq_id": "EQ-RT-A2",
+  "name": "版税甲二",
+  "initial_holder": "{{alice}}",
+  "operator": "{{alice}}"
+}
+
+### 26. 合成 EQ-RT-B1（期初 Bob；TX-00000014）
+POST {{baseUrl}}/api/equipment/synthesize
+Content-Type: application/json
+
+{
+  "eq_id": "EQ-RT-B1",
+  "name": "版税乙一",
+  "initial_holder": "{{bob}}",
+  "operator": "{{bob}}"
+}
+
+### 27. 合成 EQ-RT-C1（期初 Carol；TX-00000015）
+POST {{baseUrl}}/api/equipment/synthesize
+Content-Type: application/json
+
+{
+  "eq_id": "EQ-RT-C1",
+  "name": "版税丙一",
+  "initial_holder": "{{carol}}",
+  "operator": "{{carol}}"
+}
+
+### 28. 合成 EQ-RT-E1（期初 Erin；TX-00000016）
+POST {{baseUrl}}/api/equipment/synthesize
+Content-Type: application/json
+
+{
+  "eq_id": "EQ-RT-E1",
+  "name": "版税丁一",
+  "initial_holder": "{{erin}}",
+  "operator": "{{erin}}"
+}
+
+### 29. Alice 把 EQ-RT-A1 单件卖给打包商户（TX-00000017）
+POST {{baseUrl}}/api/transfer
+Content-Type: application/json
+
+{ "root_eq_id": "EQ-RT-A1", "operator": "{{alice}}", "to_address": "{{merchant}}" }
+
+### 30. Alice 把 EQ-RT-A2 卖给商户（TX-00000018）
+POST {{baseUrl}}/api/transfer
+Content-Type: application/json
+
+{ "root_eq_id": "EQ-RT-A2", "operator": "{{alice}}", "to_address": "{{merchant}}" }
+
+### 31. Bob 把 EQ-RT-B1 卖给商户（TX-00000019）
+POST {{baseUrl}}/api/transfer
+Content-Type: application/json
+
+{ "root_eq_id": "EQ-RT-B1", "operator": "{{bob}}", "to_address": "{{merchant}}" }
+
+### 32. Carol 把 EQ-RT-C1 卖给商户（TX-00000020）
+POST {{baseUrl}}/api/transfer
+Content-Type: application/json
+
+{ "root_eq_id": "EQ-RT-C1", "operator": "{{carol}}", "to_address": "{{merchant}}" }
+
+### 33. Erin 把 EQ-RT-E1 卖给商户（TX-00000021）
+POST {{baseUrl}}/api/transfer
+Content-Type: application/json
+
+{ "root_eq_id": "EQ-RT-E1", "operator": "{{erin}}", "to_address": "{{merchant}}" }
+
+### 34. 装配 RT-A2 入 RT-A1（TX-00000022）
+POST {{baseUrl}}/api/assembly/attach
+Content-Type: application/json
+
+{ "child_eq_id": "EQ-RT-A2", "parent_eq_id": "EQ-RT-A1", "operator": "{{merchant}}" }
+
+### 35. 装配 RT-B1 入 RT-A1（TX-00000023）
+POST {{baseUrl}}/api/assembly/attach
+Content-Type: application/json
+
+{ "child_eq_id": "EQ-RT-B1", "parent_eq_id": "EQ-RT-A1", "operator": "{{merchant}}" }
+
+### 36. 装配 RT-C1 入 RT-A1（TX-00000024）
+POST {{baseUrl}}/api/assembly/attach
+Content-Type: application/json
+
+{ "child_eq_id": "EQ-RT-C1", "parent_eq_id": "EQ-RT-A1", "operator": "{{merchant}}" }
+
+### 37. 装配 RT-E1 入 RT-A1（TX-00000025）
+POST {{baseUrl}}/api/assembly/attach
+Content-Type: application/json
+
+{ "child_eq_id": "EQ-RT-E1", "parent_eq_id": "EQ-RT-A1", "operator": "{{merchant}}" }
+
+### 38. ★核心：商户整包出售给 buyer，请求里填待分版税 royalty_amount=12
+# 预期 TX-00000026；响应 royalty.by_address：Alice=6、Bob=2、Carol=2、Erin=2
+# 该笔过户仍只写 1 条根归属版本 + 1 条流水 + 1 行 royalty_deals（与 5 件无关）
+POST {{baseUrl}}/api/transfer
+Content-Type: application/json
+
+{
+  "root_eq_id": "EQ-RT-A1",
+  "operator": "{{merchant}}",
+  "to_address": "{{buyer}}",
+  "royalty_amount": 12
+}
+
+### 39. 成交后拆包：买家拆出 EQ-RT-C1（TX-00000027，装拆/过户照常入账）
+POST {{baseUrl}}/api/assembly/detach
+Content-Type: application/json
+
+{ "eq_id": "EQ-RT-C1", "operator": "{{buyer}}" }
+
+### 40. 拆出的 RT-C1 包转售给 Carol（TX-00000028；不影响 TX-00000026 的分账）
+POST {{baseUrl}}/api/transfer
+Content-Type: application/json
+
+{ "root_eq_id": "EQ-RT-C1", "operator": "{{buyer}}", "to_address": "{{carol}}" }
+
+### 41. 查该笔成交的完整分账方案与领取状态（拆包/转售后金额不变）
+GET {{baseUrl}}/api/royalty/deals/TX-00000026
+
+### 42. ★拆包后领款：Alice 凭自己的地址 + 成交流水 TX-00000026 领款
+# 预期 200，回执 RCPT-00000001，amount=6（RT-A1=3 + RT-A2=3，replayed=false）
+POST {{baseUrl}}/api/royalty/claim
+Content-Type: application/json
+
+{ "txn_no": "TX-00000026", "address": "{{alice}}" }
+
+### 43. ★同一地址重送同笔领款（大写地址验证大小写归一）-> 200 原回执 RCPT-00000001
+# 响应 replayed=true，receipt_no/amount/created_at 与第 42 段完全一致，不新增回执
+POST {{baseUrl}}/api/royalty/claim
+Content-Type: application/json
+
+{ "txn_no": "TX-00000026", "address": "{{aliceUpper}}" }
+
+### 44. Bob 领款（预期 RCPT-00000002，amount=2）
+POST {{baseUrl}}/api/royalty/claim
+Content-Type: application/json
+
+{ "txn_no": "TX-00000026", "address": "{{bob}}" }
+
+### 45. Carol 领款（预期 RCPT-00000003，amount=2；她刚转售拿回 RT-C1 不影响版税）
+POST {{baseUrl}}/api/royalty/claim
+Content-Type: application/json
+
+{ "txn_no": "TX-00000026", "address": "{{carol}}" }
+
+### 46. Erin 领款（预期 RCPT-00000004，amount=2）
+POST {{baseUrl}}/api/royalty/claim
+Content-Type: application/json
+
+{ "txn_no": "TX-00000026", "address": "{{erin}}" }
+
+### 47. 零额退回：陌生地址在本笔分账合计为 0 -> 409 ROYALTY_ZERO_ENTITLEMENT
+# 不产生回执，账面照旧；重送仍同样拒绝
+POST {{baseUrl}}/api/royalty/claim
+Content-Type: application/json
+
+{ "txn_no": "TX-00000026", "address": "{{dead}}" }
+
+### 48. 该笔成交的领款回执台账（预期 total=4）与按地址过滤
+GET {{baseUrl}}/api/royalty/claims?txn_no=TX-00000026
+GET {{baseUrl}}/api/royalty/claims?address={{alice}}
+
+### 49. 按回执号查 Alice 的原回执
+GET {{baseUrl}}/api/royalty/claims/RCPT-00000001
+
+### 50. 负例：对未填版税的普通过户（如第 13 段 TX-00000009）领款 -> 409 ROYALTY_NOT_ATTACHED
+POST {{baseUrl}}/api/royalty/claim
+Content-Type: application/json
+
+{ "txn_no": "TX-00000009", "address": "{{alice}}" }

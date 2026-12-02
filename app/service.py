@@ -23,7 +23,7 @@ from typing import Any, Iterator
 from .config import db_path
 from .db import connect
 from .errors import DomainError
-from .schemas import AttachIn, DetachIn, SynthesizeIn, TransferIn
+from .schemas import AttachIn, DetachIn, RoyaltyClaimIn, SynthesizeIn, TransferIn
 
 # ---------------------------------------------------------------- 基础工具
 
@@ -272,6 +272,129 @@ def chain_view(conn: sqlite3.Connection, eq_id: str, seq: int) -> dict[str, Any]
     }
 
 
+# ---------------------------------------------------------------- 版税分账
+
+def compute_royalty_schedule(
+    conn: sqlite3.Connection, root_id: str, seq: int, amount: int
+) -> dict[str, Any]:
+    """按成交入账时点（流水 ``seq`` 之后）的包内装备计算待分版税方案。
+
+    分配规则（与题目一一对应，全部为代币最小单位的整数运算）：
+
+    1. 包内每件装备算一份，**根件也算一份**，``n = 成员数``；
+    2. 每件先均分 ``base, rem = divmod(amount, n)``，即每件 ``base``；
+    3. 余下 ``rem`` 个单位，按**装备号升序**每件补一单位（升序前 ``rem`` 件各 +1）；
+    4. 最后把各件分得的单位数，按每件装备的 ``initial_holder``（合成时归一、永不改变）
+       地址合计，得到每个期初持有人地址的应领额。
+
+    分账只依赖版本化边在 ``seq`` 时点的还原结果与不可变的期初持有人，因此成交后
+    拆包 / 转售 / 重启都不会改变本笔分账；本函数同时被“成交落账快照”和“领款计算”
+    复用，保证两处算法一致。
+    """
+    if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
+        raise DomainError(422, "INVALID_ROYALTY_AMOUNT", "royalty_amount 必须是代币最小单位的正整数")
+
+    pkg = package_at(conn, root_id, seq)
+    members = pkg["members"]
+    if not members:
+        raise DomainError(500, "ROYALTY_PACKAGE_EMPTY", f"成交时点根包 {root_id} 没有任何成员装备")
+
+    # 装备号升序：TEXT 主键的字典序（与 SQLite ORDER BY eq_id ASC 一致）。
+    ordered = sorted(members, key=lambda m: str(m["eq_id"]))
+    n = len(ordered)
+    base, rem = divmod(amount, n)
+
+    items: list[dict[str, Any]] = []
+    by_addr_map: dict[str, dict[str, Any]] = {}
+    for idx, member in enumerate(ordered):
+        tail_extra = 1 if idx < rem else 0
+        share = base + tail_extra
+        holder = member["initial_holder"]
+        items.append(
+            {
+                "eq_id": member["eq_id"],
+                "name": member["name"],
+                "order_index": idx,
+                "initial_holder": holder,
+                "base_share": base,
+                "tail_extra": tail_extra,
+                "share": share,
+            }
+        )
+        bucket = by_addr_map.setdefault(
+            holder, {"address": holder, "amount": 0, "item_count": 0, "eq_ids": []}
+        )
+        bucket["amount"] += share
+        bucket["item_count"] += 1
+        bucket["eq_ids"].append(member["eq_id"])
+
+    by_address = [by_addr_map[addr] for addr in sorted(by_addr_map)]
+    if sum(item["share"] for item in items) != amount:
+        # 整数均分 + 尾差补一在数学上必然守恒；出现不一致说明分账数据异常。
+        raise DomainError(500, "ROYALTY_SPLIT_CORRUPT", "版税逐件分配合计与待分总额不一致")
+
+    return {
+        "royalty_amount": amount,
+        "amount_unit": "token_smallest_unit",
+        "root_eq_id": root_id,
+        "member_count": n,
+        "base_per_item": base,
+        "remainder_units": rem,
+        "tail_rule": "余下单位按装备号升序每件补一单位",
+        "tail_eq_ids": [item["eq_id"] for item in items[:rem]],
+        "items": items,
+        "by_address": by_address,
+    }
+
+
+def _receipt_view(row: sqlite3.Row, *, replayed: bool) -> dict[str, Any]:
+    """把 royalty_claims 行组装成领款回执响应（同时平铺关键字段与嵌套 receipt）。"""
+    items = json.loads(row["items_json"])
+    receipt = {
+        "receipt_no": row["receipt_no"],
+        "txn_no": row["txn_no"],
+        "deal_seq": int(row["deal_seq"]),
+        "address": row["address"],
+        "amount": int(row["amount"]),
+        "amount_unit": "token_smallest_unit",
+        "items": items,
+        "created_at": row["created_at"],
+    }
+    if replayed:
+        message = f"同一地址重送同笔领款，只取原回执 {row['receipt_no']}（实领 {row['amount']}）"
+    else:
+        message = (
+            f"领款成功：地址 {row['address']} 凭成交 {row['txn_no']} 实领 "
+            f"{row['amount']} 个最小单位，回执 {row['receipt_no']}"
+        )
+    return {
+        "ok": True,
+        "type": "ROYALTY_CLAIM",
+        "replayed": replayed,
+        "message": message,
+        "receipt": receipt,
+        "receipt_no": receipt["receipt_no"],
+        "txn_no": receipt["txn_no"],
+        "address": receipt["address"],
+        "amount": receipt["amount"],
+    }
+
+
+def _load_royalty_deal(conn: sqlite3.Connection, txn_no: str) -> sqlite3.Row:
+    deal = conn.execute("SELECT * FROM royalty_deals WHERE txn_no = ?", (txn_no,)).fetchone()
+    if deal is not None:
+        return deal
+    txn = conn.execute("SELECT txn_no, type FROM transactions WHERE txn_no = ?", (txn_no,)).fetchone()
+    if txn is None:
+        raise DomainError(404, "TXN_NOT_FOUND", f"流水号不存在：{txn_no}")
+    raise DomainError(
+        409,
+        "ROYALTY_NOT_ATTACHED",
+        f"流水 {txn_no}（类型 {txn['type']}）是未填版税的过户/其他操作，"
+        "没有待分版税分账，不能领款或查询分账方案",
+    )
+
+
 # ---------------------------------------------------------------- 写操作
 
 def synthesize(body: SynthesizeIn) -> dict[str, Any]:
@@ -516,10 +639,16 @@ def detach(body: DetachIn) -> dict[str, Any]:
 
 
 def transfer(body: TransferIn) -> dict[str, Any]:
-    """整包过户：只有最外层根可过户；只追加根归属版本，子件随包换主。"""
+    """整包过户：只有最外层根可过户；只追加根归属版本，子件随包换主。
+
+    请求可选 ``royalty_amount``（代币最小单位正整数）：成交入账时按当时包内装备
+    做版税分账并写一行 ``royalty_deals`` 快照（新增记录数与包内件数无关）；
+    不填则与普通过户完全一致。
+    """
     operator = norm_address(body.operator, "operator")
     to_holder = norm_address(body.to_address, "to_address")
     root_id = body.root_eq_id.strip()
+    royalty_amount = body.royalty_amount  # None 或已通过 ge=1 校验的正整数
 
     with writing_conn() as conn:
         now = now_iso()
@@ -545,6 +674,26 @@ def transfer(body: TransferIn) -> dict[str, Any]:
                 "未写入任何流水或归属",
             )
 
+        # 若填报待分版税：在本笔事务内按成交时点包内成员算出分账方案，
+        # 并只追加一行 royalty_deals（不逐件写分配行，写入量与包内件数无关）。
+        royalty_schedule: dict[str, Any] | None = None
+        if royalty_amount is not None:
+            royalty_schedule = compute_royalty_schedule(conn, root_id, seq, int(royalty_amount))
+            conn.execute(
+                """INSERT INTO royalty_deals(
+                       txn_no, seq, root_eq_id, royalty_amount, member_count, allocation_json, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    txn_no,
+                    seq,
+                    root_id,
+                    int(royalty_amount),
+                    royalty_schedule["member_count"],
+                    json.dumps(royalty_schedule, ensure_ascii=False, separators=(",", ":")),
+                    now,
+                ),
+            )
+
         # 唯一的状态写入：根装备新增一条持有人版本。不遍历、不更新包内任何子件。
         conn.execute(
             """INSERT INTO root_ownership(root_eq_id, owner, since_seq, txn_no, created_at)
@@ -552,7 +701,27 @@ def transfer(body: TransferIn) -> dict[str, Any]:
             (root_id, to_holder, seq, txn_no, now),
         )
 
-        payload = {"root_eq_id": root_id, "from_holder": holder, "to_holder": to_holder}
+        payload = {
+            "root_eq_id": root_id,
+            "from_holder": holder,
+            "to_holder": to_holder,
+            "royalty_amount": royalty_amount,
+        }
+        result: dict[str, Any] = {
+            "root_eq_id": root_id,
+            "from_holder": holder,
+            "holder": to_holder,
+        }
+        if royalty_schedule is not None:
+            result["royalty"] = {
+                "txn_no": txn_no,
+                "royalty_amount": royalty_schedule["royalty_amount"],
+                "member_count": royalty_schedule["member_count"],
+                "base_per_item": royalty_schedule["base_per_item"],
+                "remainder_units": royalty_schedule["remainder_units"],
+                "tail_eq_ids": royalty_schedule["tail_eq_ids"],
+                "by_address": royalty_schedule["by_address"],
+            }
         view = chain_view(conn, root_id, seq)
         append_txn(
             conn,
@@ -561,8 +730,19 @@ def transfer(body: TransferIn) -> dict[str, Any]:
             txn_type="TRANSFER",
             operator=operator,
             payload=payload,
-            result={"root_eq_id": root_id, "from_holder": holder, "holder": to_holder},
+            result=result,
             now=now,
+        )
+
+    message = f"整包 {root_id} 已过户：{holder} -> {to_holder}（子件随包换主）"
+    if royalty_schedule is not None:
+        message += (
+            f"；已登记待分版税 {royalty_schedule['royalty_amount']} 个最小单位："
+            f"包内 {royalty_schedule['member_count']} 件均分（每件 "
+            f"{royalty_schedule['base_per_item']}，尾差 "
+            f"{royalty_schedule['remainder_units']} 单位按装备号升序补 "
+            f"{', '.join(royalty_schedule['tail_eq_ids']) or '无'}），"
+            f"已按 {len(royalty_schedule['by_address'])} 个期初持有人地址合计待领额"
         )
 
     return {
@@ -570,8 +750,9 @@ def transfer(body: TransferIn) -> dict[str, Any]:
         "txn_no": txn_no,
         "seq": seq,
         "type": "TRANSFER",
-        "message": f"整包 {root_id} 已过户：{holder} -> {to_holder}（子件随包换主）",
+        "message": message,
         "result": view,
+        "royalty": royalty_schedule,
     }
 
 
@@ -689,6 +870,187 @@ def list_equipment(limit: int = 100, offset: int = 0) -> dict[str, Any]:
         conn.close()
 
 
+# ---------------------------------------------------------------- 版税领款与查询
+
+def claim_royalty(body: RoyaltyClaimIn) -> dict[str, Any]:
+    """收款人凭自己的地址 + 成交流水在离线账本领款。
+
+    - 应领额由该笔成交冻结的分账方案按地址合计得出（不依赖当前装配/持有状态）；
+    - 合计为 0 -> ``ROYALTY_ZERO_ENTITLEMENT``，不写回执、账面照旧；
+    - ``(txn_no, address)`` 已有回执 -> 原样返回首份回执（``replayed=true``），
+      不新增任何记录；唯一索引在并发下兜底。
+    """
+    txn_no = body.txn_no.strip()
+    address = norm_address(body.address, "address")
+
+    with writing_conn() as conn:
+        deal = _load_royalty_deal(conn, txn_no)
+        schedule = compute_royalty_schedule(
+            conn, deal["root_eq_id"], int(deal["seq"]), int(deal["royalty_amount"])
+        )
+        bucket = next((b for b in schedule["by_address"] if b["address"] == address), None)
+        amount = int(bucket["amount"]) if bucket is not None else 0
+
+        if amount <= 0:
+            raise DomainError(
+                409,
+                "ROYALTY_ZERO_ENTITLEMENT",
+                f"地址 {address} 在成交 {txn_no} 的版税分账中合计为 0（未持有包内任一"
+                "分得单位的装备期初份额）；零额领款退回，账本不产生回执或任何改动",
+                details={
+                    "txn_no": txn_no,
+                    "address": address,
+                    "amount": 0,
+                    "royalty_amount": int(deal["royalty_amount"]),
+                    "member_count": int(deal["member_count"]),
+                },
+            )
+
+        existing = conn.execute(
+            "SELECT * FROM royalty_claims WHERE txn_no = ? AND address = ?",
+            (txn_no, address),
+        ).fetchone()
+        if existing is not None:
+            # 重送同笔领款：只取原回执（金额/回执号/时间均不变）。
+            return _receipt_view(existing, replayed=True)
+
+        now = now_iso()
+        receipt_seq = int(
+            conn.execute("SELECT COALESCE(MAX(id), 0) + 1 AS s FROM royalty_claims").fetchone()["s"]
+        )
+        receipt_no = f"RCPT-{receipt_seq:08d}"
+        items_detail = [it for it in schedule["items"] if it["initial_holder"] == address]
+        try:
+            conn.execute(
+                """INSERT INTO royalty_claims(
+                       id, receipt_no, txn_no, deal_seq, address, amount, items_json, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    receipt_seq,
+                    receipt_no,
+                    txn_no,
+                    int(deal["seq"]),
+                    address,
+                    amount,
+                    json.dumps(items_detail, ensure_ascii=False, separators=(",", ":")),
+                    now,
+                ),
+            )
+        except sqlite3.IntegrityError:
+            # 并发重送撞上唯一索引：改为取回已提交的原回执。
+            row = conn.execute(
+                "SELECT * FROM royalty_claims WHERE txn_no = ? AND address = ?",
+                (txn_no, address),
+            ).fetchone()
+            if row is not None:
+                return _receipt_view(row, replayed=True)
+            raise
+
+        row = conn.execute("SELECT * FROM royalty_claims WHERE receipt_no = ?", (receipt_no,)).fetchone()
+        return _receipt_view(row, replayed=False)
+
+
+def get_royalty_deal(txn_no: str) -> dict[str, Any]:
+    """查一笔带版税成交的完整分账方案与各地址领取状态（重启后同样可查）。"""
+    txn_no = txn_no.strip()
+    conn = connect()
+    try:
+        deal = conn.execute("SELECT * FROM royalty_deals WHERE txn_no = ?", (txn_no,)).fetchone()
+        if deal is None:
+            _load_royalty_deal(conn, txn_no)  # 复用 404/409 判定
+            raise DomainError(500, "ROYALTY_DEAL_MISSING", "版税成交记录读取异常")
+        schedule = json.loads(deal["allocation_json"])
+        claims = conn.execute(
+            "SELECT * FROM royalty_claims WHERE txn_no = ? ORDER BY id", (txn_no,)
+        ).fetchall()
+        claimed_by_addr = {c["address"]: c for c in claims}
+
+        by_address: list[dict[str, Any]] = []
+        for bucket in schedule["by_address"]:
+            claim = claimed_by_addr.get(bucket["address"])
+            by_address.append(
+                {
+                    **bucket,
+                    "claimed": claim is not None,
+                    "receipt_no": claim["receipt_no"] if claim is not None else None,
+                    "claimed_amount": int(claim["amount"]) if claim is not None else 0,
+                    "claimed_at": claim["created_at"] if claim is not None else None,
+                }
+            )
+        claimed_total = sum(int(c["amount"]) for c in claims)
+        return {
+            "ok": True,
+            "deal": {
+                "txn_no": deal["txn_no"],
+                "seq": int(deal["seq"]),
+                "root_eq_id": deal["root_eq_id"],
+                "royalty_amount": int(deal["royalty_amount"]),
+                "member_count": int(deal["member_count"]),
+                "created_at": deal["created_at"],
+                "amount_unit": schedule.get("amount_unit", "token_smallest_unit"),
+                "base_per_item": schedule["base_per_item"],
+                "remainder_units": schedule["remainder_units"],
+                "tail_rule": schedule["tail_rule"],
+                "tail_eq_ids": schedule["tail_eq_ids"],
+                "items": schedule["items"],
+                "by_address": by_address,
+                "claim_count": len(claims),
+                "claimed_total": claimed_total,
+                "unclaimed_total": int(deal["royalty_amount"]) - claimed_total,
+            },
+        }
+    finally:
+        conn.close()
+
+
+def get_royalty_receipt(receipt_no: str) -> dict[str, Any]:
+    """按回执号查领款回执。"""
+    receipt_no = receipt_no.strip()
+    conn = connect()
+    try:
+        row = conn.execute(
+            "SELECT * FROM royalty_claims WHERE receipt_no = ?", (receipt_no,)
+        ).fetchone()
+        if row is None:
+            raise DomainError(404, "RECEIPT_NOT_FOUND", f"领款回执不存在：{receipt_no}")
+        return {"ok": True, "receipt": _receipt_view(row, replayed=False)["receipt"]}
+    finally:
+        conn.close()
+
+
+def list_royalty_claims(
+    txn_no: str | None = None,
+    address: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """领款回执台账：可按成交流水 / 地址过滤，按回执序号倒序。"""
+    limit = max(1, min(limit, 200))
+    offset = max(0, offset)
+    where: list[str] = []
+    params: list[Any] = []
+    if txn_no and txn_no.strip():
+        where.append("txn_no = ?")
+        params.append(txn_no.strip())
+    if address and address.strip():
+        where.append("address = ?")
+        params.append(norm_address(address, "address"))
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
+    conn = connect()
+    try:
+        total = int(
+            conn.execute(f"SELECT COUNT(*) AS c FROM royalty_claims{clause}", params).fetchone()["c"]
+        )
+        rows = conn.execute(
+            f"SELECT * FROM royalty_claims{clause} ORDER BY id DESC LIMIT ? OFFSET ?",
+            [*params, limit, offset],
+        ).fetchall()
+        items = [_receipt_view(row, replayed=False)["receipt"] for row in rows]
+        return {"ok": True, "total": total, "limit": limit, "offset": offset, "items": items}
+    finally:
+        conn.close()
+
+
 def health() -> dict[str, Any]:
     conn = connect()
     try:
@@ -702,6 +1064,12 @@ def health() -> dict[str, Any]:
                 "assembly_edges": int(conn.execute("SELECT COUNT(*) AS c FROM assembly_edges").fetchone()["c"]),
                 "ownership_versions": int(
                     conn.execute("SELECT COUNT(*) AS c FROM root_ownership").fetchone()["c"]
+                ),
+                "royalty_deals": int(
+                    conn.execute("SELECT COUNT(*) AS c FROM royalty_deals").fetchone()["c"]
+                ),
+                "royalty_claims": int(
+                    conn.execute("SELECT COUNT(*) AS c FROM royalty_claims").fetchone()["c"]
                 ),
             },
         }

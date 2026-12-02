@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import json
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -18,7 +19,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from . import service
 from .db import init_db
 from .errors import DomainError
-from .schemas import AttachIn, DetachIn, SynthesizeIn, TransferIn
+from .schemas import AttachIn, DetachIn, RoyaltyClaimIn, SynthesizeIn, TransferIn
 
 
 @asynccontextmanager
@@ -36,8 +37,9 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
         openapi_tags=[
             {"name": "meta", "description": "健康检查与账本概览"},
-            {"name": "write", "description": "合成 / 装配 / 拆出 / 整包过户（均按入账时点持有人核验操作地址）"},
+            {"name": "write", "description": "合成 / 装配 / 拆出 / 整包过户（均按入账时点持有人核验操作地址；过户可填待分版税）"},
             {"name": "query", "description": "凭装备号 + 流水号核对入账后的装配链与持有人"},
+            {"name": "royalty", "description": "组合出售版税分账方案查询与按期初持有人地址领款（回执幂等）"},
             {"name": "ledger", "description": "流水与装备台账查询"},
         ],
     )
@@ -56,6 +58,12 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(RequestValidationError)
     async def validation_error_handler(request, exc: RequestValidationError) -> JSONResponse:
+        # Pydantic 自定义校验器的 errors() 可能在 ctx 中携带原始异常对象，
+        # 直接交给 JSONResponse 的标准编码器会二次报错；统一转成 JSON 安全结构。
+        try:
+            details = json.loads(json.dumps(exc.errors(), ensure_ascii=False, default=str))
+        except Exception:  # noqa: BLE001
+            details = [{"type": "validation_error", "msg": "请求参数校验失败"}]
         return JSONResponse(
             status_code=422,
             content={
@@ -63,7 +71,7 @@ def create_app() -> FastAPI:
                 "error": {
                     "code": "INVALID_REQUEST",
                     "message": "请求体/查询参数缺失或格式不正确，整笔请求未执行",
-                    "details": exc.errors(),
+                    "details": details,
                 },
             },
         )
@@ -97,7 +105,11 @@ def create_app() -> FastAPI:
                 "POST /api/equipment/synthesize",
                 "POST /api/assembly/attach",
                 "POST /api/assembly/detach",
-                "POST /api/transfer",
+                "POST /api/transfer  (可选 royalty_amount 待分版税)",
+                "POST /api/royalty/claim  {txn_no, address}",
+                "GET  /api/royalty/deals/{txn_no}",
+                "GET  /api/royalty/claims?txn_no=&address=",
+                "GET  /api/royalty/claims/{receipt_no}",
                 "GET  /api/query/chain?equipment_id=&txn_no=",
                 "GET  /api/equipment/{eq_id}",
                 "GET  /api/transactions",
@@ -140,10 +152,52 @@ def create_app() -> FastAPI:
     @app.post(
         "/api/transfer",
         tags=["write"],
-        summary="最外层整包过户（写入量与包内件数无关，子件随包换主）",
+        summary="最外层整包过户（写入量与包内件数无关，子件随包换主；可填 royalty_amount 待分版税）",
     )
     def transfer(body: TransferIn) -> dict[str, Any]:
         return service.transfer(body)
+
+    # ---------------------------------------------------------- 版税分账与领款
+
+    @app.post(
+        "/api/royalty/claim",
+        tags=["royalty"],
+        summary="收款人凭地址 + 成交流水领版税；同地址重送同笔只返回原回执，零额退回且账面不变",
+    )
+    @app.post("/api/royalty/claims", include_in_schema=False)  # 复数路径别名
+    def royalty_claim(body: RoyaltyClaimIn) -> dict[str, Any]:
+        # 与 transfer/attach/detach 等动作接口一致统一返回 200；
+        # 首次领款与重放的区别由响应体 replayed 与回执号是否复用表达。
+        return service.claim_royalty(body)
+
+    @app.get(
+        "/api/royalty/deals/{txn_no}",
+        tags=["royalty"],
+        summary="查一笔带版税成交的分账方案（逐件均分/尾差/按期初持有人合计）与领取状态",
+    )
+    def royalty_deal(txn_no: str) -> dict[str, Any]:
+        return service.get_royalty_deal(txn_no)
+
+    @app.get(
+        "/api/royalty/claims",
+        tags=["royalty"],
+        summary="领款回执台账（可按 txn_no / address 过滤）",
+    )
+    def royalty_claims(
+        txn_no: str | None = Query(None, min_length=1, max_length=32),
+        address: str | None = Query(None, min_length=1, max_length=128),
+        limit: int = Query(50, ge=1, le=200),
+        offset: int = Query(0, ge=0),
+    ) -> dict[str, Any]:
+        return service.list_royalty_claims(txn_no=txn_no, address=address, limit=limit, offset=offset)
+
+    @app.get(
+        "/api/royalty/claims/{receipt_no}",
+        tags=["royalty"],
+        summary="按回执号查领款回执",
+    )
+    def royalty_receipt(receipt_no: str) -> dict[str, Any]:
+        return service.get_royalty_receipt(receipt_no)
 
     # ---------------------------------------------------------- 读操作
 

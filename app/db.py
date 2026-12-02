@@ -21,6 +21,9 @@ from __future__ import annotations
 
 import sqlite3
 
+# 待分版税的分账成交（royalty_deals，一笔过户一行）与领款回执
+# （royalty_claims，txn_no+address 唯一）见下方 SCHEMA 内的表注释。
+
 from .config import db_path
 
 SCHEMA = """
@@ -84,6 +87,37 @@ CREATE TABLE IF NOT EXISTS root_ownership (
 
 CREATE INDEX IF NOT EXISTS ix_ownership_root_since
     ON root_ownership(root_eq_id, since_seq DESC, id DESC);
+
+-- 待分版税成交记录：一笔带版税的整包过户一行（写入记录数与包内件数无关）。
+-- allocation_json 是成交入账时点按“均分 + 装备号升序尾差补一 + 按期初持有人合计”
+-- 算出的分账快照；分账时点固定为 seq，之后拆包/转售/重启均不改变。
+CREATE TABLE IF NOT EXISTS royalty_deals (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    txn_no          TEXT NOT NULL UNIQUE,              -- 成交流水号（TRANSFER）
+    seq             INTEGER NOT NULL UNIQUE,           -- 成交内部序号（历史分账时点）
+    root_eq_id      TEXT NOT NULL,                     -- 被整包过户的最外层根装备
+    royalty_amount  INTEGER NOT NULL CHECK (royalty_amount > 0),  -- 待分版税总额（最小单位正整数）
+    member_count    INTEGER NOT NULL CHECK (member_count >= 1),   -- 成交时点包内件数（根算一份）
+    allocation_json TEXT NOT NULL,                     -- 逐件分配 + 按期初持有人合计的快照
+    created_at      TEXT NOT NULL
+);
+
+-- 版税领款回执：(成交流水, 领款地址) 唯一 -> 同地址重送同笔只返回原回执。
+CREATE TABLE IF NOT EXISTS royalty_claims (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    receipt_no  TEXT NOT NULL UNIQUE,                  -- 回执号 RCPT-00000001 ...
+    txn_no      TEXT NOT NULL,                        -- 对应的成交流水号
+    deal_seq    INTEGER NOT NULL,                     -- 成交内部序号
+    address     TEXT NOT NULL,                         -- 领款地址（归一为小写）
+    amount      INTEGER NOT NULL CHECK (amount > 0),   -- 实领额（该地址合计，恒为正）
+    items_json  TEXT NOT NULL,                         -- 贡献明细：各装备分得单位数
+    created_at  TEXT NOT NULL,
+    UNIQUE (txn_no, address)
+);
+
+CREATE INDEX IF NOT EXISTS ix_royalty_claims_txn ON royalty_claims(txn_no);
+CREATE INDEX IF NOT EXISTS ix_royalty_claims_address ON royalty_claims(address);
+CREATE INDEX IF NOT EXISTS ix_royalty_deals_root ON royalty_deals(root_eq_id);
 """
 
 
